@@ -1,7 +1,10 @@
 """
     AFB FFmpeg GUI
-    A simple interface made using Python & Tkinter to speed up FFmpeg video to image sequence conversions. 
-    (fourth draft adds threading, still only a little error checking)
+    Version: 0.8.0
+    A simple interface made using Python & Tkinter to speed up FFmpeg video to image sequence conversions.
+    Author: Antony @ AFB Creative
+    License: GPL v3 (https://www.gnu.org/licenses/gpl-3.0)
+    GitHub: https://github.com/AFB-Creative/AFB-FFmpeg-GUI 
 """
 import os
 from pathlib import Path
@@ -12,18 +15,18 @@ from decimal import Decimal, ROUND_HALF_DOWN
 import textwrap
 import tempfile
 import re
-from threading import Thread
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from tkinter import *
 from tkinter import ttk
 from tkinter import font
 from tkinter import filedialog
 from tkinter import PhotoImage
 
-
+# Main class: GUI window and most functions
 class MainWindow:
 
     def __init__(self, root):
-
         # Define custom fonts
         font_heading = font.Font(size=13, weight="bold")
         font_bold = font.Font(weight="bold")
@@ -60,9 +63,13 @@ class MainWindow:
         "progress" : "",
         "meta" : ""
         }
-        self.hideable = ["options_frame", "cmd_button", "cmd_label", "meta_head", "preview_head", "progress_bar", "view_button", "trim_frame", "copy_cmd_button"]
+        self.hideable = ["options_frame", "cmd_button", "cmd_label", "meta_head", "preview_head", "progress_bar", "view_button", "trim_frame", "copy_cmd_button", "cancel_button"]
         self.last_processed = ""
         self.in_folder = ""
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        self.future = None
+        self.worker = None
+        self.cancel_event = threading.Event()
 
         root.title("AFB FFmpeg Video to Image Sequence GUI")
 
@@ -139,9 +146,9 @@ class MainWindow:
         ttk.Label(self.options_frame, text="FPS", font=font_italic).grid(column=1, row=3, sticky="W")
         
         # FPS options
-        fps_list = ["Auto", "1", "5", "10", "12", "15", "20", "23.976", "24", "25", "29.97", "30", "48", "50", "59.94", "60", "96", "119.88", "120"] # Maybe add a custom option?
+        fps_list = ["Auto", "1", "5", "8", "10", "12", "15", "20", "23.976", "24", "25", "29.97", "30", "48", "50", "59.94", "60", "96", "119.88", "120"] # Maybe add a custom option?
         self.fps_var = StringVar(value=self.defaults["fps"])
-        fps_menu = ttk.Combobox(self.options_frame, width = 8, values=fps_list, textvariable = self.fps_var, state="readonly", cursor="hand2")
+        fps_menu = ttk.Combobox(self.options_frame, width = 8, values=fps_list, textvariable = self.fps_var, cursor="hand2")
         fps_menu.grid(column=2, row=3, sticky="NW")
         
         # Scale Label
@@ -276,12 +283,15 @@ class MainWindow:
         self.end_s_spinbox.grid(column=6, row=2, sticky="NE", padx=5)
 
         # Notes for trimming
+        # Trim by Frame note
         ttk.Label(self.trim_f_frame, text="Note: Trim is inclusive (e.g. 'start 4 end 5' = frames 4 and 5); start frame will be 1 less in FFmpeg command", font=font_note, wraplength=225).grid(column=3, row=1, rowspan=2, sticky="NW", padx=20)
+        # Trim by time note
         ttk.Label(self.trim_t_frame, text="Note: Subseconds allowed but trim by frame may be simpler", font=font_note, wraplength=200).grid(column=8, row=1, sticky="NW", padx=10)
+        # Editable time per frame variable
         self.time_per_frame_var = StringVar()
         ttk.Label(self.trim_t_frame, textvariable=self.time_per_frame_var, font=font_note, wraplength=200).grid(column=8, row=2, sticky="NW", padx=10)
 
-        # File number start check option
+        # File name starting number (1 or first frame) checkbox option
         self.start_frame_check_var = BooleanVar(value=self.defaults["start_frame_check"]) # False by default
         self.start_frame_check = Checkbutton(self.trim_frame, text="Number files from trim start frame instead of from 1", variable=self.start_frame_check_var, font=font_italic, cursor="hand2")
         self.start_frame_check.grid(column=1, columnspan=3, row=3, sticky="W")
@@ -301,6 +311,7 @@ class MainWindow:
         self.cmd_button = ttk.Button(main_frame, text="Make command", command=self.make_command, padding=(5, 2, 5, 2), cursor="hand2")
         self.cmd_button.grid(column=1, row=11, sticky="EW")
 
+        # FFmpeg command label
         self.cmd_label_var = StringVar(value=self.defaults["cmd_label"])
         self.cmd_label = ttk.Label(main_frame, textvariable=self.cmd_label_var, font=font_italic, justify="left", wraplength=500)
         self.cmd_label.grid(column=2, columnspan=3, row=11, sticky="WE")
@@ -318,6 +329,10 @@ class MainWindow:
         self.exe_button = ttk.Button(main_frame, text="Run FFmpeg", command=self.run_tool, padding=(5, 2, 5, 2))
         self.exe_button.grid(column=1, row=15, sticky="EW")
         self.exe_button.config(state="disabled", cursor="")
+
+        # FFmpeg cancel tool button
+        self.cancel_button = ttk.Button(main_frame, text="Cancel FFmpeg", command=self.cancel_tool, padding=(5, 2, 5, 2), cursor="hand2")
+        self.cancel_button.grid(column=1, row=15, sticky="EW")
 
         # FFmpeg tool progress report
         self.progress_var = StringVar(value=self.defaults["progress"])
@@ -366,7 +381,7 @@ class MainWindow:
             # Prompt user for a video file
             sel_file = filedialog.askopenfilename(
                 title="Select a file",
-                initialdir=None,        # starting folder - to add later
+                initialdir=None,        # starting folder - to add later?
                 filetypes=[
                     ("Video files", "*.mp4 *.mkv *.mov *.avi *.webm *.flv *.wmv *.m4v *.mpg *.mpeg *.ts *.m2ts *.3gp *.ogv"),
                     ("MP4", "*.mp4"),
@@ -376,16 +391,19 @@ class MainWindow:
             )       # Returns file path or empty string (need to return None if sending to separate function)
             
             current_input = str(self.in_var.get())
-
+            
+            # Selected file is new; fill entry box and process it
             if current_input != sel_file and sel_file != "":
                 self.in_var.set(sel_file)
                 self.process_file(sel_file)
 
+            # Selected file is same as currently in the entry box; reset command and progress but leave rest
             elif current_input == sel_file:
                 self.reset_vars("progress", "cmd", "cmd_label")
                 self.widget_vis(False, "progress_bar", "view_button", "copy_cmd_button")
                 self.exe_button.config(state="disabled", cursor="")
 
+            # Window closed without selection or escaped, reset
             else:
                 self.in_var.set("No file selected")
                 self.reset_vars("progress", "cmd", "cmd_label", "meta")
@@ -393,7 +411,7 @@ class MainWindow:
                 self.widget_vis(True, "process_button", "process_label")
                 self.preview_image.configure(image=self.empty_img)
                 self.exe_button.config(state="disabled", cursor="")
-        except:
+        except: # Other error in selection; reset
             self.in_var.set("Error selecting file")
             self.reset_vars("progress", "cmd", "cmd_label", "meta")
             self.widget_vis()
@@ -409,22 +427,28 @@ class MainWindow:
                 title="Select a folder",
                 initialdir=None,        # starting folder
             )       # Returns folder path or empty string (need to return None if sending to separate function)
+
             current_output = str(self.out_var.get())
+
+            # Selected folder is new; fill entry box and reset command/progress
             if current_output != sel_dir and sel_dir != "":
                 self.out_var.set(sel_dir)
                 self.reset_vars("progress", "cmd", "cmd_label")
                 self.widget_vis(False, "progress_bar", "view_button","copy_cmd_button")
             
+            # Selected folder is the same as current; reset command/progress
             elif current_output == sel_dir:
                 self.reset_vars("progress", "cmd", "cmd_label")
                 self.widget_vis(False, "progress_bar", "view_button","copy_cmd_button")
                 self.exe_button.config(state="disabled", cursor="")
+            # Window closed without selection or escaped; reset
             else:
                 self.out_var.set("No folder selected")
                 self.cmd_label_var.set("No folder selected")
                 self.reset_vars("progress", "cmd")
                 self.widget_vis(False, "progress_bar", "view_button","copy_cmd_button")
                 self.exe_button.config(state="disabled", cursor="")
+        # Other error in selection process; reset
         except:
             self.out_var.set("Error selecting folder")
             self.reset_vars("progress", "cmd", "cmd_label")
@@ -437,7 +461,8 @@ class MainWindow:
         processing_path = Path(self.processing)
         
         video_extensions = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".wmv", ".m4v", ".mpg", ".mpeg", ".ts", ".m2ts", ".3gp", ".ogv"}
-        # Check whether input is a video
+        
+        # Check whether input is a video; reset if not
         if not any(str(to_process).lower().endswith(ext) for ext in video_extensions):
             self.reset_vars("progress", "cmd_label")
             self.widget_vis(True, "process_button", "process_label")
@@ -446,17 +471,19 @@ class MainWindow:
             self.cmd_var.set("Error: Input file is not a video")
             return False
 
+        # Show options, reset & hide trim options / start frame
         self.widget_vis(True, "options_frame")
         self.reset_vars("trim_check", "trim_method", "start_frame_check")
         self.widget_vis(False, "trim_frame")
 
+        # Check for absolute paths
         if processing_path.is_absolute():
             self.in_folder = processing_path.parent
         else:
             self.in_folder = processing_path.relative_to(Path.cwd())
         
+        # Get file stem
         stem = processing_path.stem
-        
         #extension = processing_path.suffix # If needed?      
         
         try:
@@ -608,7 +635,7 @@ class MainWindow:
                 filters = []
                 ext = "." + self.fmt_var.get()
                 fps = self.fps_var.get()
-                scale = float(self.scale_var.get())
+                scale = self.scale_var.get()
                 self.num_digits = len(str(self.in_frames))
                 start_number = "1"
                 if self.pad_check_var.get():
@@ -761,14 +788,30 @@ class MainWindow:
                             self.total_expected_frames = (end_frame - start_frame)
                 
                 if fps != "Auto":
-                    filters.append(f"fps={fps}")
-                    if float(fps) != round(self.in_fps, 3):
-                        self.cmd_label_var.set("Note: FPS differs from source so output frame numbers will shift")
+                    try:
+                        flt = float(fps)
+                        if flt != round(self.in_fps, 3):
+                            self.cmd_label_var.set("Note: FPS differs from source so output frame numbers will shift")
+                            self.total_expected_frames = int((self.total_expected_frames / self.in_fps) * flt)
+                            filters.append(f"fps={flt}")
+                            self.fps_checked = flt
+                    except:
+                        self.cmd_label_var.set("Note: selected FPS caused an error (was it typed?); ignored")
+                        self.fps_checked = "Auto"
+                else:
+                    self.fps_checked = "Auto"
 
-                if scale != 1.0:
-                    new_width = int(self.in_width * scale)
-                    new_height = int(self.in_height * scale)
-                    filters.append(f"scale={str(new_width)}:{str(new_height)}")
+                if scale.rstrip('0').rstrip('.') != "1":
+                    try:
+                        flt = float(scale)
+                        new_width = int(self.in_width * flt)
+                        new_height = int(self.in_height * flt)
+                        if new_width != self.in_width or new_height != self.in_height:
+                            filters.append(f"scale={str(new_width)}:{str(new_height)}")
+                        else:
+                            self.cmd_label_var.set("Note: selected Scale factor doesn't change effective size")
+                    except:
+                        self.cmd_label_var.set("Note: selected Scale factor caused an error (was it typed?); ignored")
 
                 # Add filters to command
                 if filters:
@@ -786,6 +829,8 @@ class MainWindow:
                 self.cmd_var.set(" ".join(self.ffmpeg_cmd))
                 self.exe_button.config(state="normal", cursor="hand2")
                 self.progress_var.set(f"Now run FFmpeg; expected output: {self.total_expected_frames} images")
+                self.progress_bar["value"] = 0
+                self.widget_vis(False, "progress_bar", "view_button")
                 self.widget_vis(True, "copy_cmd_button")
         except:
             self.cmd_label_var.set("Error making command: check entries are valid")
@@ -793,44 +838,7 @@ class MainWindow:
             self.widget_vis(False, "progress_bar", "view_button","copy_cmd_button")
             self.exe_button.config(state="disabled", cursor="")
                 
-    def run_tool(self):
-        # Check overwrite status
-        if not self.overwrite_var.get():
-            check = self.check_existing()
-
-            if check in ("No folder", "No files"):
-                pass # Folder doesn't exist, or there are no files in it: continue
-            elif check == "Not dir":
-                # Error
-                self.progress_var.set("Error: Output path is not a folder; please check")
-                return
-            elif isinstance(check, (int, float)):
-                if check != 0:
-                    self.progress_var.set(f"Error: {str(check)}/{str(self.in_frames)} files exist but \"overwrite\" is off; click to view")
-                    # Reveal the view folder button to look at output
-                    self.widget_vis(True, "view_button")
-                    self.widget_vis(False, "progress_bar")
-                    return
-                else:
-                    pass # There are files but none match, continue
-            else:
-                self.progress_var.set("Error: unknown")
-                return
-
-
-        fps = self.fps_var.get()
-        if fps == "Auto":
-            fps = self.in_fps
-        else:
-            fps = float(fps)
-        
-        worker = Worker(self.ffmpeg_cmd, self.progress_var, self.progress_bar, self.output_folder, self.total_expected_frames)
-        worker.start()  # Threaded so GUI won't freeze
-        
-        # Reveal the view folder button to look at output
-        self.widget_vis(True, "view_button")
-
-    # Get the monitor size and locate window in the centre
+   # Get the monitor size and locate window in the centre
     def center_geometry(self):
         w = root.winfo_reqwidth()
         h = root.winfo_reqheight()+10
@@ -900,23 +908,23 @@ class MainWindow:
                 return "No files"
             else:
                 num = 0
-                # Checκ whether exisiting files match intended creations
-                for frame in range(1, self.in_frames + 1):
-                    padded = f"{frame:0{self.num_digits}d}"
-
-                    to_match = re.sub(r"%(\d+)d", str(padded), str(self.file_txt))
+                
+                # Checκ whether existing files match intended creations
+                for frame in range(1, self.total_expected_frames + 1):
+                    to_match = re.sub(r"%(\d*)d", lambda m: f"{frame:0{int(m.group(1)) if m.group(1) else 1}d}", str(self.file_txt))
                     
                     if to_match in files:
                         num = num + 1
                     else:
                         continue
-
+                
                 return num
         
         # Run through each intended file name and check if it also exists
         # Return number of files / total that already exist
         # Cancel operation
     
+    # Open output folder to view files
     def view_folder(self):
         folder = self.output_folder
         if not folder:
@@ -1034,24 +1042,94 @@ class MainWindow:
     def copy_command(self):
         root.clipboard_clear()
         root.clipboard_append(self.cmd_var.get())
+    
+    # Cancel operation
+    def cancel_tool(self):
+        self.cancel_event.set() # Signal cancellation
+
+    # Check whether worker has finished, enable button and view folder if so
+    def check_result(self):
+        if self.future and self.future.done():
+            result = self.future.result()
+            
+            if result == 0: # Success
+                # Reveal the view folder button to look at output
+                self.widget_vis(True, "view_button")
+            elif result == 2: # User cancelled, still show folder
+                self.widget_vis(True, "view_button")
+            else: # Error, print error text
+                print(result)
+                
+            # Hide cancel button, show & enable run button at the end
+            self.widget_vis(False, "cancel_button")
+            self.widget_vis(True, "exe_button")
+            self.exe_button.config(state="normal")
+        else:
+            root.after(100, self.check_result)
+
+    def run_tool(self):
+        self.cancel_event.clear() # reset cancel flag
+
+        # Check overwrite status
+        if not self.overwrite_var.get():
+            check = self.check_existing()
+
+            if check in ("No folder", "No files"):
+                pass # Folder doesn't exist, or there are no files in it: continue
+            elif check == "Not dir":
+                # Error
+                self.progress_var.set("Error: Output path is not a folder; please check")
+                return
+            elif isinstance(check, (int, float)):
+                if check != 0:
+                    self.progress_var.set(f"Error: {str(check)}/{str(self.total_expected_frames)} files exist but \"overwrite\" is off; check files")
+                    # Reveal the view folder button to look at output
+                    self.widget_vis(True, "view_button")
+                    self.widget_vis(False, "progress_bar")
+                    return
+                else:
+                    pass # There are files but none match, continue
+            else:
+                self.progress_var.set("Error: unknown")
+                return
 
 
+        fps = self.fps_checked
+        if fps == "Auto":
+            fps = self.in_fps
+        else:
+            fps = float(fps)
+        
+        # Disable buttons and reset progress before starting
+        self.widget_vis(True, "cancel_button")
+        self.widget_vis(False, "exe_button")
+        self.exe_button.config(state="disabled")
+        self.progress_bar["value"] = 0
 
-class Worker(Thread):
-    def __init__(self, ffmpeg_cmd, progress_var, progress_bar, output_folder, frames):
+        # Run FFmpeg command through worker thread so GUI won't freeze
+        self.worker = Worker(self.ffmpeg_cmd, self.progress_var, self.progress_bar, self.output_folder, self.total_expected_frames, self.cancel_event)
+        self.future = self.executor.submit(self.worker.run)
+        
+        root.after(100, self.check_result)
+
+# Worker class to run the FFmpeg command in a separate thread
+class Worker(threading.Thread):
+    def __init__(self, ffmpeg_cmd, progress_var, progress_bar, output_folder, frames, cancel_event=None):
         super().__init__()
-        self.ffmpeg_cmd = ffmpeg_cmd  # FFmpeg command
-        self.progress_var = progress_var  # Label variable
-        self.progress_bar = progress_bar    # Progress bar
-        self.output_folder = output_folder # Output folder
-        self.frames = frames # Number of frames
+        self.ffmpeg_cmd = ffmpeg_cmd  # Generated FFmpeg command
+        self.progress_var = progress_var  # Progress label variable
+        self.progress_bar = progress_bar    # Progress bar widget
+        self.output_folder = output_folder # Output folder path
+        self.frames = frames # Number of frames expected
+        self.cancel_event = cancel_event or threading.Event()
+        self.proc = None
 
-        self.result = None  # Store result here
+        # For result/error reporting
         self.error = None   # Store error report here
 
     # Run FFmpeg
     def run(self):
-        # Execute your placeholder FFmpeg command here.
+        # Update status
         self.progress_var.set("Starting conversion ...")
 
         try:
@@ -1064,11 +1142,12 @@ class Worker(Thread):
                     # Make missing folders
                     self.output_folder.mkdir(parents=True, exist_ok=True)
 
+                    # Check intended destination exists as a directory
                     if not Path(self.output_folder).is_dir():
                         self.cmd_var.set("Error: Output folder doesn't exist")
                     else:
                         # Run FFmpeg
-                        proc = subprocess.Popen(
+                        self.proc = subprocess.Popen(
                             self.ffmpeg_cmd, 
                             stderr=subprocess.PIPE, 
                             universal_newlines=True
@@ -1078,9 +1157,12 @@ class Worker(Thread):
                         self.progress_bar["value"] = 0
                         self.progress_bar.grid()
                         
-                        # Parse FFmpeg output for progress
+                        # Parse FFmpeg output for progress & update label/progress bar
                         total_frames = int(self.frames)  # Total expected frame number
-                        for line in proc.stderr:
+                        for line in self.proc.stderr:
+                            if self.cancel_event.is_set():  # Check here first!
+                                break
+
                             if "frame=" in line:
                                 parts = line.split("frame=")[1].split()[0].strip().split("/")
                                 current_frame = int(parts[0])
@@ -1088,22 +1170,36 @@ class Worker(Thread):
                                 self.progress_var.set(f"Converting: {current_frame}/{total_frames} ({percent:.1f}%)")
                                 self.progress_bar["value"] = percent
 
-                        proc.wait()
+                        if not self.cancel_event.is_set():  # Wait and process if not canceled
+                            self.proc.wait()
 
-                        if proc.returncode != 0:
-                            raise subprocess.CalledProcessError(proc.returncode, self.ffmpeg_cmd)
-                        
-                        else:   
-                            self.progress_bar["value"] = 100 # In case the last check was under 100%
-                            self.progress_var.set(f"The FFmpeg tool ran successfully")
+                            if self.proc.returncode != 0:
+                                raise subprocess.CalledProcessError(self.proc.returncode, self.ffmpeg_cmd)
+                            
+                            else:
+                                self.progress_bar["value"] = 100 # In case the last check was under 100%
+                                self.progress_var.set(f"The FFmpeg tool ran successfully")
+                                return 0
                 
                 except Exception as e:
-                    self.result = 1
-                    self.error = f"Failed: {str(e)}"
+                    if not self.cancel_event.is_set():
+                        self.error = f"Error: {str(e)}"
+                    else:
+                        self.error = "Error: Cancelled"
+                    return self.error
             else:
+                self.error = "Error: No FFmpeg command to run"
                 self.progress_var.set("Error: No FFmpeg command to run")
-        except:
+                return self.error
+        except Exception as e:
+            self.error = f"Error: {str(e)}"
             self.progress_var.set("Error: Tool failed")
+            return self.error
+        
+        # Cleanup on cancel or error
+        if self.cancel_event.is_set() and self.proc:
+            self.proc.terminate()
+            return 2
 
 root = Tk()
 MainWindow(root)
